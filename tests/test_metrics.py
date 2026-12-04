@@ -37,3 +37,14 @@ def test_zero_duration_first_collision():
     assert m["mission_visibility"]==0
     assert m["mission_cov_eff"]==0
 
+
+
+def test_mpc_solve_time_stats_only_when_recorded():
+    time=np.array([0.,1.])
+    args=(time,np.zeros((2,1,17)),np.zeros((2,3)),np.zeros((2,1,3)),1,1)
+    events=[dict(execution_s=.2,mpc_solve_s=.1),dict(execution_s=.4,mpc_solve_s=None),
+            dict(execution_s=.6,mpc_solve_s=.3)]
+    m=calculate(*args,events=events)
+    assert m["execution_s_mean"]==pytest.approx(.4)
+    assert m["mpc_solve_s_mean"]==pytest.approx(.2) and m["mpc_solve_s_max"]==pytest.approx(.3)
+    assert "mpc_solve_s_mean" not in calculate(*args,events=[dict(execution_s=.2,mpc_solve_s=None)])

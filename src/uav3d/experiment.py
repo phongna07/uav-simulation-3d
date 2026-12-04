@@ -15,7 +15,7 @@ import time
 import numpy as np
 from .physics import RotorPyBackend, resolve_physics_workers
 from .scheduler import SPEED_GUARD_KD, SpeedGuard, plan_against_snapshot
-from . import progress, upstream
+from . import mpc_backend, progress, upstream
 
 
 def jsonable(value):
@@ -182,6 +182,11 @@ def run(args):
     init_start = time.perf_counter()
     progress.log(tag,"loading upstream scenario and controller ...")
     cfg,world,starts = upstream.load(args.scenario,args.controller)
+    backend_name = getattr(args,"mpc_backend","python")
+    mpc_info = mpc_backend.install(backend_name,cfg.CONTROLLER)
+    if backend_name != "python":
+        progress.log(tag,f"MPC backend {backend_name}: {mpc_info['implementation']} "
+                         f"({mpc_info['library']})")
     issues = cfg.validate_config()
     for level,message in issues:
         if level != "INFO":
@@ -227,6 +232,7 @@ def run(args):
                          physics_dt=args.physics_dt,physics_workers=physics_workers,
                          planning_period=cfg.TIMESTEP,
                          scheduling="parallel",planning_delay="none",command_execution="hold_latest",
+                         mpc_backend=mpc_info,
                          speed_guard=None if guard is None else
                          dict(vmax=guard.vmax,band=guard.band,kd=guard.kd,
                               speedup_cut_above=guard.vmax-guard.band,applies_to="all_controllers"),
@@ -272,17 +278,32 @@ def run(args):
             def plan(i, robot):
                 robot.requested_command = None
                 robot.used_backup = False
+                mpc = getattr(robot,"mpc",None)
+                solves = len(mpc.solve_times) if mpc is not None else 0
+                if backend_name == "compare":
+                    mpc_backend.clear_pending(robot)
                 before = time.perf_counter()
                 robot.computeControlSignal(robots)
                 measured = time.perf_counter()-before
                 if robot.requested_command is None:
                     raise RuntimeError("Upstream failed to issue an acceleration command")
                 robot.planned = True
+                # Read-only: the MPC solve share of this call (upstream solve_times).
+                robot.mpc_solve_s = (mpc_backend.solve_time(robot,mpc,solves)
+                                     if cfg.CONTROLLER == "ours" else None)
+                if backend_name == "compare":
+                    # Untimed: the plant is paused and `measured` is already taken.
+                    shadow = mpc_backend.shadow_solve(robot)
+                    if shadow is not None:
+                        shadow = dict(round=round_index,drone=i,time=release,**shadow)
+                        with (out/mpc_backend.COMPARE_FILE).open("a") as f:
+                            f.write(json.dumps(shadow)+"\n")
                 return measured
 
             def deliver(i, robot, measured):
                 record = dict(round=round_index,drone=i,observed_at=release,completed_at=release,
-                              execution_s=measured,requested_command=robot.requested_command.tolist(),
+                              execution_s=measured,mpc_solve_s=getattr(robot,"mpc_solve_s",None),
+                              requested_command=robot.requested_command.tolist(),
                               used_backup=bool(getattr(robot,"used_backup",False)),
                               solver_failures=upstream.failure_count(robot,cfg.CONTROLLER))
                 sim.hold(i,robot.requested_command)

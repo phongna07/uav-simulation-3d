@@ -80,7 +80,7 @@ def calculate(time, aircraft, target, status, horizon, fov_half, events=(), resu
         if episode is not None:
             episodes.append(float(time[-1]-episode))
     def stats(key, scale=1.):
-        vals = [e[key]*scale for e in events]
+        vals = [e[key]*scale for e in events if e.get(key) is not None]
         return {f"{key}_{name}":float(fn(vals)) if vals else None
                 for name,fn in (("mean",np.mean),("p95",lambda x:np.percentile(x,95)),("max",np.max))}
     all_joined = len(joins)==n
@@ -99,6 +99,8 @@ def calculate(time, aircraft, target, status, horizon, fov_half, events=(), resu
              mission_time_s=float(time[-1]),horizon_s=horizon,
              computation_calls=len(events))
     m.update(stats("execution_s"))
+    if any(e.get("mpc_solve_s") is not None for e in events):
+        m.update(stats("mpc_solve_s"))
     if result:
         m.update(wall_time_s=result.get("wall_time_s"),throughput=result.get("throughput"),
                  termination=result.get("status"),collision=result.get("collision"))

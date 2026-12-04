@@ -39,6 +39,18 @@ Upstream is pinned to `188edd780e40e771cba37ecd5c6a50ca37f2f89f`.
 Use an editable project checkout; `UAV3D_UPSTREAM` can override the submodule
 location if the adapter is installed elsewhere.
 
+The optional Rust MPC backend (see [Rust MPC backend](#rust-mpc-backend-ours))
+needs a Rust toolchain (stable, via [rustup](https://rustup.rs)) and links the
+IPOPT library from the CasADi wheel, so run `uv sync` first:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+cargo build --release --manifest-path rust/uav3d-mpc/Cargo.toml
+cargo test --release --manifest-path rust/uav3d-mpc/Cargo.toml   # derivative checks
+```
+
+The Python suite skips the Rust equivalence test if the library is not built.
+
 ## Running
 
 ```bash
@@ -179,6 +191,86 @@ durations do not affect the mission, so the same seed and options reproduce the
 same trajectories. This is distinct from `replay`, which only renders recorded
 aircraft poses.
 
+## Rust MPC backend (`ours`)
+
+`--mpc-backend rust` replaces the solver layer of `ours`, upstream's
+parametric NMPC `mpc_problem.MPCProblem`, with an equivalent Rust
+implementation (`rust/uav3d-mpc`, loaded by `src/uav3d/mpc_rust.py`). The
+mission is unchanged: the same RotorPy 6-DoF plant, scheduler, speed guard and
+upstream planner (sensing, JPS, corridors, formation, modes, CONTINGENCY
+fallback). Only the MPC solve runs in Rust.
+
+What "the same logic" means here:
+
+- **Same NLP.** Rust builds the problem that CasADi's `Opti` hands to IPOPT,
+  term by term. The decision vector is `[X, U, S, Sc, Sb, Xb, Ub]` in CasADi's
+  column-major order. Constraint rows follow the order of the `subject_to`
+  calls, in Opti's canonical form, with the parameter-dependent bounds (corridor
+  recovery allowance, `x0`). The cost is the same, and the gradient, Jacobian
+  and Lagrangian Hessian are hand-derived and exact. `fmax` derivatives follow
+  CasADi's tie rule. The Jacobian and the upper-triangular Hessian have
+  CasADi's sparsity pattern *and* entry order. Argument handling (face padding
+  with `BIG`, `corr_relax`, broadcasts, backup warm start, `last_backup`) is
+  ported from `MPCProblem._solve`. The dynamics matrices come from upstream
+  `dynamics.model`.
+- **Same solver.** It is the IPOPT 3.14 shared library bundled in the CasADi
+  wheel (MUMPS with the same OpenBLAS/METIS), called through IPOPT's C
+  interface. It uses upstream's `IPOPT_OPTIONS`, `linear_solver=mumps` (as
+  CasADi forces), and CasADi's success rule (`Solve_Succeeded`,
+  `Solved_To_Acceptable_Level`, `Feasible_Point_Found`). Only the IPOPT path is
+  ported; `MPC_SOLVER=sqp` is rejected.
+- **Checked.** `tests/test_mpc_rust.py` compares the two on inputs captured from
+  upstream's planner. The sparsity and order must be identical; `g`, the bounds
+  and the start point bit-identical; `f`, gradient, Jacobian and Hessian equal
+  to 1e-12 relative; both solves must succeed with the same status and agree to
+  1e-6. `cargo test` checks every derivative against finite differences. The
+  remaining differences come from floating-point evaluation order in `f`,
+  gradient and Hessian (≈1e-14 relative), which shifts IPOPT iterates by about
+  1e-12–1e-9. CasADi alone is bit-for-bit reproducible.
+
+The backend is a compatibility layer: it rebinds one name,
+`robot_jps.MPCProblem` (the class upstream instantiates for each UAV), and edits
+no upstream file. `config.json` records `mpc_backend` (name, rebinding, library
+path and SHA-256). The library refuses to load when Rust sources are newer than
+the build. It applies only to `ours`: `run` rejects it for other controllers,
+and `benchmark --mpc-backend rust` passes it to `ours` only, so the other four
+methods are unaffected. Default `python` reproduces earlier runs unchanged.
+
+Modes:
+
+```bash
+uv run uav3d run --mpc-backend rust    --out runs/ours-rust      # Rust MPC flies the mission
+uv run uav3d run --mpc-backend compare --out runs/ours-compare   # CasADi flies, Rust shadows
+uv run uav3d mpc-compare runs/ours-compare                       # -> mpc_compare_summary.json
+```
+
+`compare` flies upstream's CasADi MPC; the trajectory is bit-identical to
+`python`. After each timed planner call, with the plant paused and the time
+already measured, the Rust MPC re-solves the identical problem from the
+identical warm start. Each pair of results and timings goes to
+`mpc_compare.jsonl`. That run's `wall_time_s` includes the shadow solves; its
+`execution_s` does not.
+
+Measured on a full `scen1` mission (749 s, 37,450 MPC solves, one host):
+
+- **Per-solve comparison** (`compare` mode). Every solve succeeded in both
+  backends with the same IPOPT status; 37,444/37,450 also took the same number
+  of iterations. The median `|ΔU|` is 2e-16 and the largest 4e-6 m/s².
+- **Solve time.** The mean went from 46.3 ms (CasADi) to 38.4 ms (Rust), 1.21×;
+  Rust was faster on 98.8 % of solves.
+- **Separate `python` and `rust` missions.** The aircraft trajectories stayed
+  within 1e-9 m of each other, and every mission metric is identical.
+
+The gain is capped because about 37.6 ms of each solve is IPOPT's interior-point
+and MUMPS linear algebra, the same library in both backends. Rust removes
+CasADi's function evaluation (2.7 → 0.4 ms) and the Opti wrapper overhead
+(about 6 → 0.3 ms). A larger speedup needs a different solver or linear
+algebra, which would change the algorithm's numerics.
+
+Every `ours` event now records `mpc_solve_s`, the MPC share of `execution_s`
+(upstream's own `solve_times`, including argument handling and the solver call).
+Metrics then report `mpc_solve_s_mean/p95/max`.
+
 ## Physical model and collision definition
 
 All methods command **world-frame horizontal acceleration in m/s²**, including
@@ -240,7 +332,11 @@ Each run saves:
   `target`, applied `command`, and published `status` (`TRACK`, leader, fail streak).
 - `events.jsonl`: each planning call: round, drone, release time
   (`observed_at`, equal to the delivery time `completed_at`), measured
-  `execution_s`, requested acceleration, and fallback flags.
+  `execution_s`, its MPC share `mpc_solve_s` (`ours` only), requested
+  acceleration, and fallback flags.
+- `mpc_compare.jsonl` (`--mpc-backend compare` only): per MPC solve, both
+  backends' success, IPOPT status, iterations, solve and function-evaluation
+  times, and the largest differences in `U[0]`, `U`, `X` and the backup `Xb`.
 - `plans.npz`: published predictions, their release epochs,
   and drone IDs. Prediction layout follows upstream `[x,y,z,vx,vy,vz]`.
 - `result.json`, `planning.log`, and `metrics.json`/`.csv`/`.md`.
