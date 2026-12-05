@@ -55,9 +55,11 @@ def parser():
         q.add_argument("--mpc-backend",choices=MPC_BACKENDS,default="python",
                        help="MPC solver layer of the 'ours' controller: 'python' (default; upstream "
                             "CasADi MPCProblem), 'rust' (same NLP and IPOPT build, Rust problem "
-                            "layer; build rust/uav3d-mpc first) or 'compare' (python drives, Rust "
-                            "re-solves every problem untimed into mpc_compare.jsonl). Benchmark "
-                            "applies it to 'ours' only")
+                            "layer; build rust/uav3d-mpc first), 'rust-native' (same Rust NLP "
+                            "solved by ripopt+rmumps, the Rust ports of IPOPT and MUMPS), "
+                            "'compare' / 'compare-native' (python drives, the rust / rust-native "
+                            "MPC re-solves every problem untimed into mpc_compare.jsonl). "
+                            "Benchmark applies it to 'ours' only")
         q.add_argument("--out",help="new output directory (must not already exist)")
         add_progress_flag(q)
         if name=="benchmark":
@@ -65,7 +67,7 @@ def parser():
     q = sub.add_parser("metrics",help="recompute timestamp-based metrics from recorded data")
     q.add_argument("directory")
     add_progress_flag(q)
-    q = sub.add_parser("mpc-compare",help="summarize a --mpc-backend compare run (python vs rust MPC)")
+    q = sub.add_parser("mpc-compare",help="summarize a --mpc-backend compare|compare-native run (python vs rust MPC)")
     q.add_argument("directory")
     q = sub.add_parser("collect",help="add recorded runs to the per-preset tables in metrics/")
     q.add_argument("runs",nargs="*",help="run directories, or names under runs/ (a benchmark "
@@ -139,7 +141,7 @@ def main(argv=None):
         if args.physics_workers!="auto" and not (args.physics_workers.isdigit() and int(args.physics_workers)>=1):
             p.error("--physics-workers must be 'auto' or a positive integer")
         if args.command!="benchmark" and args.mpc_backend!="python" and args.controller!="ours":
-            p.error("--mpc-backend rust|compare applies to --controller ours only")
+            p.error(f"--mpc-backend {args.mpc_backend} applies to --controller ours only")
     if args.command=="_worker":
         from threadpoolctl import threadpool_limits
         from .experiment import run
@@ -204,7 +206,7 @@ def main(argv=None):
         from .mpc_backend import COMPARE_FILE, summarize, summary_line
         path = Path(args.directory)/COMPARE_FILE
         if not path.exists():
-            p.error(f"{path} not found (record it with: uav3d run --mpc-backend compare)")
+            p.error(f"{path} not found (record it with: uav3d run --mpc-backend compare or compare-native)")
         s = summarize(json.loads(line) for line in path.read_text().splitlines() if line.strip())
         (Path(args.directory)/"mpc_compare_summary.json").write_text(json.dumps(s,indent=2)+"\n")
         progress.log("mpc-compare",summary_line(s))

@@ -74,7 +74,9 @@ def library_path():
 
 def _sources():
     files = [CRATE/"Cargo.toml",CRATE/"build.rs"]
-    return files+sorted((CRATE/"src").glob("*.rs"))
+    # the library statically links the Rust ports of IPOPT and MUMPS
+    return files+sorted(f for d in (CRATE,ROOT/"rust"/"ripopt",ROOT/"rust"/"rmumps")
+                        for f in (d/"src").glob("*.rs"))
 
 
 def stale_sources(path=None):
@@ -123,6 +125,8 @@ def load_library():
     _PI = ctypes.POINTER(ctypes.c_int32)
     lib.uav3d_mpc_structure.argtypes = [ctypes.c_void_p,_PI,_PI,_PI,_PI]
     lib.uav3d_mpc_eval.argtypes = [ctypes.c_void_p,_PD,_D,_PD,_PD,_PD,_PD,_PD,_PD]
+    lib.uav3d_mpc_set_engine.argtypes = [ctypes.c_void_p,_I]
+    lib.uav3d_mpc_set_engine.restype = _I
     _LIB = lib
     return lib
 
@@ -178,6 +182,8 @@ class RustMPCProblem:
     """Same constructor, ``solve``/``_solve`` signature and state as upstream MPCProblem."""
 
     backend = "rust"
+    # NLP engine inside the library: 0 = IPOPT C++ library (CasADi wheel), 1 = ripopt + rmumps
+    ENGINE = 0
 
     def __init__(self, n_others, n_faces, cfg):
         solver = cfg.get("MPC_SOLVER","ipopt")
@@ -212,6 +218,8 @@ class RustMPCProblem:
                 kind,num,text = 1,float(value),None
             if self.lib.uav3d_mpc_add_option(self._h,name,kind,num,text) != 0:
                 raise ValueError(self._error())
+        if self.ENGINE and self.lib.uav3d_mpc_set_engine(self._h,self.ENGINE) != 0:
+            raise RuntimeError(self._error())
         dims = (ctypes.c_int64*4)()
         self.lib.uav3d_mpc_dims(self._h,dims)
         self.nx,self.ng,self.nnz_jac,self.nnz_hess = (int(v) for v in dims)
@@ -333,3 +341,12 @@ class RustMPCProblem:
         self.lib.uav3d_mpc_eval(self._h,_ptr(x),float(sigma),_ptr(lam),ctypes.byref(f),
                                 _ptr(g),_ptr(grad),_ptr(jac),_ptr(hess))
         return f.value,g,grad,jac,hess
+
+
+class RustNativeMPCProblem(RustMPCProblem):
+    """Same NLP, solved by ``ripopt`` + ``rmumps`` (Rust ports of IPOPT 3.14.19 and MUMPS
+    5.8.2) inside the library instead of the IPOPT/MUMPS C/Fortran build of the CasADi wheel."""
+
+    backend = "rust-native"
+    ENGINE = 1
+

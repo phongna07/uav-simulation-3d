@@ -9,3 +9,6 @@ runs/
 exports/
 .ruff_cache/
 metrics/
+
+# Rust build outputs (rust/target/tools holds the validation-only MUMPS shim build)
+rust/target/

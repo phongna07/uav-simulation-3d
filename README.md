@@ -39,9 +39,10 @@ Upstream is pinned to `188edd780e40e771cba37ecd5c6a50ca37f2f89f`.
 Use an editable project checkout; `UAV3D_UPSTREAM` can override the submodule
 location if the adapter is installed elsewhere.
 
-The optional Rust MPC backend (see [Rust MPC backend](#rust-mpc-backend-ours))
-needs a Rust toolchain (stable, via [rustup](https://rustup.rs)) and links the
-IPOPT library from the CasADi wheel, so run `uv sync` first:
+The optional Rust MPC backends (see [Rust MPC backend](#rust-mpc-backend-ours))
+need a Rust toolchain (stable, via [rustup](https://rustup.rs)). The library
+also links the IPOPT library from the CasADi wheel (used by `rust`, not by
+`rust-native`), so run `uv sync` first:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -233,7 +234,7 @@ The backend is a compatibility layer: it rebinds one name,
 no upstream file. `config.json` records `mpc_backend` (name, rebinding, library
 path and SHA-256). The library refuses to load when Rust sources are newer than
 the build. It applies only to `ours`: `run` rejects it for other controllers,
-and `benchmark --mpc-backend rust` passes it to `ours` only, so the other four
+and `benchmark --mpc-backend rust|rust-native` passes it to `ours` only, so the other four
 methods are unaffected. Default `python` reproduces earlier runs unchanged.
 
 Modes:
@@ -241,6 +242,8 @@ Modes:
 ```bash
 uv run uav3d run --mpc-backend rust    --out runs/ours-rust      # Rust MPC flies the mission
 uv run uav3d run --mpc-backend compare --out runs/ours-compare   # CasADi flies, Rust shadows
+uv run uav3d run --mpc-backend rust-native    --out runs/ours-native   # ripopt+rmumps fly
+uv run uav3d run --mpc-backend compare-native --out runs/ours-cmp-nat  # CasADi flies, they shadow
 uv run uav3d mpc-compare runs/ours-compare                       # -> mpc_compare_summary.json
 ```
 
@@ -266,6 +269,76 @@ and MUMPS linear algebra, the same library in both backends. Rust removes
 CasADi's function evaluation (2.7 → 0.4 ms) and the Opti wrapper overhead
 (about 6 → 0.3 ms). A larger speedup needs a different solver or linear
 algebra, which would change the algorithm's numerics.
+
+### Rust ports of IPOPT and MUMPS (`rust-native`)
+
+`--mpc-backend rust-native` runs the same Rust NLP through two Rust ports of
+the libraries themselves, so no C/C++/Fortran solver code is involved:
+
+- **`rust/ripopt`** ports IPOPT 3.14.19 along the code path upstream's options
+  reach: exact Hessian, gradient-based NLP scaling, `bound_relax_factor`,
+  monotone barrier update, filter line search with second-order corrections,
+  watchdog and soft restoration, the `MinC_1Nrm` restoration phase, the
+  primal-dual full-space KKT solver with inertia correction and iterative
+  refinement, CasADi's success rule, and IPOPT's return codes.
+- **`rust/rmumps`** ports the MUMPS 5.8.2 sequential symmetric-indefinite
+  path that IPOPT's `MumpsSolverInterface` drives (`SYM=2`, `ICNTL(6)=7`,
+  `ICNTL(8)=77`, pivot tolerance from IPOPT). It covers analysis (MC64
+  matching and symmetric scaling, 2x2 pairing of zero diagonals, constrained
+  AMF ordering on the compressed graph, symbolic factorization, tree
+  amalgamation and reordering), the multifrontal LDL^T factorization (front
+  assembly in MUMPS's order, threshold 1x1/2x2 pivoting with delayed pivots,
+  the same blocked update kernels), and the forward and backward solves.
+
+Each port follows the original routine by routine, in the same order of
+operations. Branches the configuration can reach but the port does not
+implement return an explicit error instead of computing something else. Any
+IPOPT option outside the ported set is rejected when the solver is set up.
+Bitwise equality is not possible, since the reference MUMPS calls OpenBLAS
+kernels, whose summation order differs from the plain loops.
+
+Validation:
+
+- `cargo test` in `rust/rmumps` (KKT residual and inertia) and `rust/ripopt`
+  (HS071 with IPOPT's iteration count).
+- `tests/test_mpc_rust.py` solves the captured upstream problems with all
+  three solvers.
+- The validation-only `rmumps_check` binary (cargo feature `mumps-ref`, which
+  links the wheel's real MUMPS through `rust/tools/mumps_ref.c`) replays
+  recorded MUMPS call sequences from a mission. On 12 sequences, the
+  permutation, tree and scaling are identical, and so are INFO and the
+  inertia on all 203 factorizations. On 390 solves the solutions agree to
+  1.5e-7 relative, with backward errors of 1.2e-12 (MUMPS) and 1.5e-12
+  (rmumps).
+- On all 1,510 MPC problems of a recorded mission, re-solved by IPOPT and by
+  ripopt+rmumps from the same start:
+  - every solve succeeded in both, with the same status;
+  - 1,505 took the same number of iterations;
+  - the median `|ΔU|` was 1e-13 (max 7e-10).
+
+`compare-native` works like `compare`, with `rust-native` as the untimed
+shadow.
+
+Measured on full `scen1` missions (749 s, 37,450 MPC solves each). All four
+backends ran at the same time on one 48-core host:
+
+| backend | mean MPC solve | median | p95 | max | mission wall time |
+|---|---|---|---|---|---|
+| `python` (CasADi + IPOPT/MUMPS) | 46.1 ms | 37.1 ms | 76.6 ms | 373 ms | 38.8 min |
+| `rust` (Rust NLP + IPOPT/MUMPS) | 39.0 ms | 30.6 ms | 67.9 ms | 357 ms | 34.2 min |
+| `rust-native` (Rust NLP + ripopt/rmumps) | **19.8 ms** | **15.7 ms** | **33.8 ms** | **172 ms** | **22.1 min** |
+
+- **Per-solve comparison** (`compare-native` mode):
+  - every solve succeeded in both backends, with the same IPOPT status;
+  - 37,442/37,450 solves took the same number of iterations;
+  - the median `|ΔU0|` is 1e-16 and the largest 2e-8 m/s²;
+  - the solve was 2.32× faster on average, and faster on all but one solve.
+- **Separate missions.**
+  - The `rust-native` aircraft trajectories stayed within 1.1e-9 m of the
+    `python` ones for the whole mission.
+  - Every mission metric is identical: 5/5 UAVs gathered by 63.3 s,
+    visibility 98.57 %, coverage efficiency 0.769.
+  - No run had a solver failure or a backup command.
 
 Every `ours` event now records `mpc_solve_s`, the MPC share of `execution_s`
 (upstream's own `solve_times`, including argument handling and the solver call).
@@ -334,7 +407,7 @@ Each run saves:
   (`observed_at`, equal to the delivery time `completed_at`), measured
   `execution_s`, its MPC share `mpc_solve_s` (`ours` only), requested
   acceleration, and fallback flags.
-- `mpc_compare.jsonl` (`--mpc-backend compare` only): per MPC solve, both
+- `mpc_compare.jsonl` (`--mpc-backend compare|compare-native` only): per MPC solve, both
   backends' success, IPOPT status, iterations, solve and function-evaluation
   times, and the largest differences in `U[0]`, `U`, `X` and the backup `Xb`.
 - `plans.npz`: published predictions, their release epochs,

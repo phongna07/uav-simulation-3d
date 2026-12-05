@@ -49,9 +49,19 @@ pub struct SolveArgs<'a> {
     pub ub_init: Option<&'a [f64]>,
 }
 
+/// Which NLP solver runs the MPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    /// the IPOPT C++ library from the CasADi wheel (with its MUMPS)
+    Ipopt,
+    /// `ripopt`, the Rust port of IPOPT, with the given sparse factorization
+    Ripopt(crate::native::LinSolver),
+}
+
 pub struct Solver {
     pub prob: Problem,
     pub options: Vec<(CString, OptValue)>,
+    pub engine: Engine,
 }
 
 struct Ctx {
@@ -190,6 +200,7 @@ impl Solver {
         Solver {
             prob,
             options: Vec::new(),
+            engine: Engine::Ipopt,
         }
     }
 
@@ -291,7 +302,10 @@ impl Solver {
         let mut x = self
             .prob
             .initial_point(args.x_init, args.u_init, args.xb_init, args.ub_init);
-        Ok(self.solve_from(&mut x))
+        match self.engine {
+            Engine::Ipopt => Ok(self.solve_from(&mut x)),
+            Engine::Ripopt(kind) => crate::native::solve_native(&self.prob, &self.options, kind, &mut x),
+        }
     }
 
     /// Run IPOPT from `x` with the current parameters (x is overwritten by the final iterate).

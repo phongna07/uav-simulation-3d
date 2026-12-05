@@ -11,9 +11,19 @@ name = "uav3d_mpc"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ripopt = { path = "../ripopt" }
+rmumps = { path = "../rmumps" }
+
+[features]
+# link the real MUMPS through rust/tools/mumps_ref.c (validation of the Rust ports only)
+mumps-ref = []
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 panic = "unwind"
+
+[[bin]]
+name = "rmumps_check"
+required-features = ["mumps-ref"]

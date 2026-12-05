@@ -184,6 +184,7 @@ def run(args):
     cfg,world,starts = upstream.load(args.scenario,args.controller)
     backend_name = getattr(args,"mpc_backend","python")
     mpc_info = mpc_backend.install(backend_name,cfg.CONTROLLER)
+    shadowing = mpc_backend.is_shadow(backend_name)
     if backend_name != "python":
         progress.log(tag,f"MPC backend {backend_name}: {mpc_info['implementation']} "
                          f"({mpc_info['library']})")
@@ -280,7 +281,7 @@ def run(args):
                 robot.used_backup = False
                 mpc = getattr(robot,"mpc",None)
                 solves = len(mpc.solve_times) if mpc is not None else 0
-                if backend_name == "compare":
+                if shadowing:
                     mpc_backend.clear_pending(robot)
                 before = time.perf_counter()
                 robot.computeControlSignal(robots)
@@ -291,7 +292,7 @@ def run(args):
                 # Read-only: the MPC solve share of this call (upstream solve_times).
                 robot.mpc_solve_s = (mpc_backend.solve_time(robot,mpc,solves)
                                      if cfg.CONTROLLER == "ours" else None)
-                if backend_name == "compare":
+                if shadowing:
                     # Untimed: the plant is paused and `measured` is already taken.
                     shadow = mpc_backend.shadow_solve(robot)
                     if shadow is not None:

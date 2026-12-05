@@ -11,6 +11,9 @@
 // Index loops mirror the X[k], U[k] notation of mpc_problem.py.
 #![allow(clippy::needless_range_loop)]
 pub mod ipopt;
+#[cfg(feature = "mumps-ref")]
+pub mod mumps_ref;
+pub mod native;
 pub mod problem;
 pub mod solver;
 
@@ -201,6 +204,23 @@ pub extern "C" fn uav3d_mpc_add_option(
     };
     h.solver.options.retain(|(k, _)| *k != key);
     h.solver.options.push((key, value));
+    0
+}
+
+/// Select the NLP engine: 0 = IPOPT library (default), 1 = ripopt + rmumps (pure Rust),
+/// 2 = ripopt + the real MUMPS (only when built with the `mumps-ref` feature).
+#[no_mangle]
+pub extern "C" fn uav3d_mpc_set_engine(h: *mut Handle, code: c_int) -> c_int {
+    use native::LinSolver;
+    use solver::Engine;
+    let h = unsafe { &mut *h };
+    h.solver.engine = match code {
+        0 => Engine::Ipopt,
+        1 => Engine::Ripopt(LinSolver::Rust),
+        2 if cfg!(feature = "mumps-ref") => Engine::Ripopt(LinSolver::Reference),
+        2 => return h.fail("engine 2 needs the `mumps-ref` cargo feature"),
+        _ => return h.fail("unknown engine code"),
+    };
     0
 }
 

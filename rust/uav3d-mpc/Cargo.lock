@@ -3,5 +3,17 @@
 version = 4
 
 [[package]]
+name = "ripopt"
+version = "0.1.0"
+
+[[package]]
+name = "rmumps"
+version = "0.1.0"
+
+[[package]]
 name = "uav3d-mpc"
 version = "0.1.0"
+dependencies = [
+ "ripopt",
+ "rmumps",
+]

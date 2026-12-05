@@ -39,4 +39,12 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib={lib}");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
     println!("cargo:rustc-env=UAV3D_IPOPT_LIB_DIR={}", dir.display());
+    // Validation-only engine: the real MUMPS through rust/tools/mumps_ref.c (prebuilt into
+    // rust/target/tools/libmumps_ref.so against the wheel's libcoinmumps).
+    if env::var_os("CARGO_FEATURE_MUMPS_REF").is_some() {
+        let tools = repo.join("rust").join("target").join("tools");
+        println!("cargo:rustc-link-search=native={}", tools.display());
+        println!("cargo:rustc-link-lib=dylib=mumps_ref");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", tools.display());
+    }
 }

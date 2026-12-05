@@ -25,7 +25,7 @@ def test_backend_flag_defaults_and_forwarding():
 
 def test_backend_rejected_for_other_controllers():
     assert mpc_backend.install("python","apf")["name"] == "python"
-    for backend in ("rust","compare"):
+    for backend in mpc_backend.BACKENDS[1:]:
         with pytest.raises(ValueError,match="'ours' controller only"):
             mpc_backend.install(backend,"pure_mpc")
 
@@ -40,11 +40,12 @@ def test_stale_library_is_detected(tmp_path):
 @needs_library
 def test_rust_mpc_matches_upstream_casadi_on_real_inputs():
     """Inputs captured from upstream's own planner (two warm-up rounds of scen1): the NLP
-    must be the same (sparsity, order, bounds, values) and the solves must agree."""
+    must be the same (sparsity, order, bounds, values) and the solves must agree, both with
+    the IPOPT library and with the Rust ports of IPOPT and MUMPS (ripopt + rmumps)."""
     source = r'''
 import copy, numpy as np
 from uav3d import upstream
-from uav3d.mpc_rust import RustMPCProblem
+from uav3d.mpc_rust import RustMPCProblem, RustNativeMPCProblem
 cfg, world, starts = upstream.load()
 import mpc_problem
 from target_manual import create_target
@@ -71,13 +72,19 @@ conf = _MPC_CFG()
 n_others, n_faces = captured[0][:2]
 py = mpc_problem.MPCProblem(n_others, n_faces, conf)
 rs = RustMPCProblem(n_others, n_faces, conf)
+nat = RustNativeMPCProblem(n_others, n_faces, conf)
 o = py.opti
 rng = np.random.default_rng(1)
 worst = 0.0
 for k, (no, nf, bk, args, kwargs) in enumerate(captured):
-    py._bk_init = rs._bk_init = bk
+    py._bk_init = rs._bk_init = nat._bk_init = bk
     ok, X, U = py._solve(*args, **kwargs)
     rok, RX, RU = rs._solve(*args, **kwargs)
+    nok, NX, NU = nat._solve(*args, **kwargs)
+    assert nok and nat.last_stats["return_status"] == rs.last_stats["return_status"], (k, nat.last_stats)
+    assert abs(nat.last_stats["iter_count"] - rs.last_stats["iter_count"]) <= 2
+    worst = max(worst, np.abs(NU - RU).max(), np.abs(NX - RX).max(),
+                np.abs(nat.last_backup[0] - rs.last_backup[0]).max())
     status = o.stats()["return_status"]
     assert ok and rok and status == rs.last_stats["return_status"], (k, status, rs.last_stats)
     assert abs(o.stats()["iter_count"] - rs.last_stats["iter_count"]) <= 2
@@ -141,3 +148,11 @@ def test_compare_summary(tmp_path):
     from uav3d.cli import main
     assert main(["mpc-compare",str(run)]) == 0
     assert json.loads((run/"mpc_compare_summary.json").read_text())["solves"] == 2
+
+
+def test_native_backend_selects_ripopt_engine():
+    assert mpc_rust.RustNativeMPCProblem.ENGINE == 1 and mpc_rust.RustMPCProblem.ENGINE == 0
+    assert mpc_rust.RustNativeMPCProblem.backend == "rust-native"
+    names = {str(f.relative_to(mpc_rust.ROOT)) for f in mpc_rust._sources()}
+    assert "rust/rmumps/src/fac.rs" in names and "rust/ripopt/src/alg.rs" in names
+    assert [b for b in mpc_backend.BACKENDS if mpc_backend.is_shadow(b)] == ["compare","compare-native"]
